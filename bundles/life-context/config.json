@@ -17,5 +17,6 @@
   "presets": ["life"],
   "toolPresets": ["life"],
   "allowFold": true,
-  "allowSelfSummary": false
+  "allowSelfSummary": false,
+  "pinHeadTurns": 1
 }

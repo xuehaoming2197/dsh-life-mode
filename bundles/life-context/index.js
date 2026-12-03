@@ -50,6 +50,12 @@ const DEFAULTS = {
    * 验过再开。
    */
   allowSelfSummary: false,
+
+  /*
+   * 开头几轮是「设定」（聊什么、什么规矩），被压掉就等于失忆。
+   * 这个数以内的回合永远不参与压缩；0 = 不钉。
+   */
+  pinHeadTurns: 1,
 }
 
 const PUNCT = /[\s\u3000，。、；：！？,.;:!?（）()\[\]【】「」『』“”"'`~～!！?？…—\-·<>《》|]+/g
@@ -515,7 +521,7 @@ function locateRun(session, run, keepTurns, segTurns) {
   const maxTurn = Math.max(...turns)
   const toLine = run.to ?? Math.max(1, maxTurn - keepTurns)
   const fromLine = run.from ?? null
-  const label = `第${fromLine ?? 1}-${toLine}轮`
+  let label = `第${fromLine ?? 1}-${toLine}轮`
   if (toLine < 1) {
     return { ok: false, reason: 'no-room', text: `最近 ${keepTurns} 轮已经占满了，前面没剩可压的。` }
   }
@@ -534,12 +540,18 @@ function locateRun(session, run, keepTurns, segTurns) {
     const ev = session.eventAt(b.seq)
     return !(ev && ev.type === 'system/message')
   })
-  /* start：第一个 >= fromTurn 的回合；end：第一个 > toLine 的回合（它自己不压） */
-  const startEntry = usable.find((b) => fromLine === null || b.turn >= fromLine)
+  /*
+   * start：第一个 >= fromTurn 的回合；end：第一个 > toLine 的回合（它自己不压）。
+   * 开头那几轮是「设定」，被压掉就等于失忆，所以单独钉住：pinHeadTurns 之内的不参与。
+   */
+  const pinned = Math.max(0, Math.floor(Number(loadConfig().pinHeadTurns) || 0))
+  const startEntry = usable.find((b) => b.turn > pinned && (fromLine === null || b.turn >= fromLine))
   const endEntry = usable.find((b) => b.turn > toLine)
   if (!startEntry || !endEntry) {
     return { ok: false, reason: 'no-boundary', label, text: `${label}找不到完整回合边界。` }
   }
+  /* 因为钉开头，实际起点可能比请求的靠后；报出去的轮次跟着实际走，别骗人 */
+  label = `第${startEntry.turn}-${Math.max(startEntry.turn, endEntry.turn - 1)}轮`
   if (startEntry.turn > toLine) {
     return {
       ok: false,
