@@ -504,6 +504,183 @@ function turnBoundaries(session) {
   return out
 }
 
+/**
+ * 把「第几轮到第几轮」落成 surface 上真实存在的两个边界。
+ * 预览和真压都走这里——不然预览说压 21-60、真压只压了 21-59，人就没法信这张账。
+ */
+function locateRun(session, run, keepTurns, segTurns) {
+  const segs = surfaceMap(session, segTurns)
+  const turns = segs.map((s) => s.turnTo).filter((t) => typeof t === 'number')
+  if (!turns.length) return { ok: false, reason: 'no-turns', text: '还没到能压的时候。' }
+  const maxTurn = Math.max(...turns)
+  const toLine = run.to ?? Math.max(1, maxTurn - keepTurns)
+  const fromLine = run.from ?? null
+  const label = `第${fromLine ?? 1}-${toLine}轮`
+  if (toLine < 1) {
+    return { ok: false, reason: 'no-room', text: `最近 ${keepTurns} 轮已经占满了，前面没剩可压的。` }
+  }
+  const bounds = turnBoundaries(session)
+  const nodes = session.surface?.nodes || []
+  /*
+   * 只留「还在 surface 上」的回合开头。
+   * 压过的段会留下日志里有、surface 里没有的边界，拿它当 end 会被拒
+   * （not found in surface），拿它当替换边界更糟。
+   * 系统提示节点要被排除，但**不能按 nodes[0] 排**：压过一次之后，开头那个节点
+   * 是压缩生成的 user/message 摘要，它可能正挂在某一轮的边界上。
+   */
+  const onSurface = new Set(nodes.map((n) => String(n)))
+  const usable = bounds.filter((b) => {
+    if (!onSurface.has(String(b.seq))) return false
+    const ev = session.eventAt(b.seq)
+    return !(ev && ev.type === 'system/message')
+  })
+  /* start：第一个 >= fromTurn 的回合；end：第一个 > toLine 的回合（它自己不压） */
+  const startEntry = usable.find((b) => fromLine === null || b.turn >= fromLine)
+  const endEntry = usable.find((b) => b.turn > toLine)
+  if (!startEntry || !endEntry) {
+    return { ok: false, reason: 'no-boundary', label, text: `${label}找不到完整回合边界。` }
+  }
+  if (startEntry.turn > toLine) {
+    return {
+      ok: false,
+      reason: 'already',
+      label,
+      text:
+        fromLine === null
+          ? `最近 ${keepTurns} 轮已经占满了，前面没剩可压的。`
+          : `${label}已经压过了（现在最早能看到第${startEntry.turn}轮）。`,
+    }
+  }
+  const idxOf = (seq) => nodes.findIndex((n) => String(n) === String(seq))
+  const startIdx = idxOf(startEntry.seq)
+  const endIdx = idxOf(endEntry.seq)
+  if (!(endIdx > startIdx)) {
+    return { ok: false, reason: 'empty', label, text: `${label}两头挨着，没东西可压。` }
+  }
+  /*
+   * compactRegion 和替换都是闭区间 [start, end]（end 自己也会被压掉）。
+   * endEntry 是「保留区起点」，所以真正传给压缩的终点要退到它前一个节点，
+   * 否则第 toLine+1 轮开头那条用户消息会被一起吞掉。
+   */
+  return {
+    ok: true,
+    startEntry,
+    endEntry,
+    startSeq: nodes[startIdx],
+    endSeq: nodes[endIdx - 1],
+    fromLine,
+    toLine,
+    label,
+  }
+}
+
+/**
+ * 事件里的人类可读文本。
+ * 注意两种结构并存：assistant/message 的正文在 data.message 里，
+ * user/message 的 data 本身就是 message。只认一种会漏掉所有用户消息。
+ */
+function eventTextOf(event) {
+  if (!event || !event.data) return ''
+  const message = event.data.message || (event.type === 'user/message' ? event.data : null)
+  return msgText(message)
+}
+
+/** 这条消息里有没有附件（文件/图片）。它们往往就是最该被压掉的那部分 */
+function hasAttachmentPart(event) {
+  if (!event || !event.data) return false
+  const message = event.data.message || (event.type === 'user/message' ? event.data : null)
+  const parts = (message && message.content) || []
+  return parts.some((p) => p && (p.type === 'file' || p.type === 'image'))
+}
+
+function fmtTokens(n) {
+  return Number(n).toLocaleString('en-US')
+}
+
+/**
+ * 一次预览的账：这段里压的是什么、占了多少。
+ * 目的不是算"省了多少"，是让人先确认"这段确实是无效内容"。
+ */
+function previewRunText(session, located, meter, windowTokens) {
+  const nodes = session.surface?.nodes || []
+  /* 用 surface 位置截取：压过一次后 seq 数值不再单调，不能用 seq 比大小 */
+  const startAt = nodes.findIndex((n) => String(n) === String(located.startEntry.seq))
+  const endAt = nodes.findIndex((n) => String(n) === String(located.endEntry.seq))
+  const surfaceNodes = startAt >= 0 && endAt > startAt ? nodes.slice(startAt, endAt) : []
+  let totalTokens = null
+  const tokenBySeq = new Map()
+  if (meter) {
+    try {
+      const measured = meter.measure(session)
+      totalTokens = Number(measured.totalTokens)
+      for (const node of measured.nodes || []) tokenBySeq.set(Number(node.seq), Number(node.tokens) || 0)
+    } catch {}
+  }
+  const groups = {
+    tools: { tokens: 0, count: 0, top: [] },
+    files: { tokens: 0, count: 0, top: [] },
+    chat: { tokens: 0, count: 0, top: [] },
+  }
+  const heads = []
+  let used = 0
+  for (const seq of surfaceNodes) {
+    const event = session.eventAt(seq)
+    const tokens = tokenBySeq.get(Number(seq)) || 0
+    used += tokens
+    const key = !event ? 'chat' : event.type === 'tool/result' ? 'tools' : hasAttachmentPart(event) ? 'files' : 'chat'
+    const raw = eventTextOf(event)
+    /* 压缩摘要节点也是 user/message，别让它冒充"起点那句话" */
+    const head = raw.startsWith('This is an automatically generated checkpoint')
+      ? '(之前压缩的旧摘要)'
+      : clip(raw, 28)
+    groups[key].tokens += tokens
+    groups[key].count += 1
+    groups[key].top.push({ tokens, head })
+    if (head) heads.push(head)
+  }
+  const lines = []
+  lines.push(`要压：${located.label}，${surfaceNodes.length} 个节点`)
+  const first = heads[0] || ''
+  const last = heads[heads.length - 1] || ''
+  if (first) lines.push(`　起点：${first}`)
+  if (last && last !== first) lines.push(`　终点：${last}`)
+  if (meter && totalTokens !== null) {
+    /* 占比很小时别显示成 0%：那看起来像"没占"，其实压掉好几千 token */
+    const pct = (total) => {
+      const raw = total > 0 ? (used / total) * 100 : null
+      if (raw === null || !Number.isFinite(raw)) return null
+      if (raw > 0 && raw < 1) return raw.toFixed(1).replace(/\.0$/, '')
+      return String(Math.round(raw))
+    }
+    const pctContext = pct(totalTokens)
+    const pctWindow = Number.isFinite(windowTokens) && windowTokens > 0 ? pct(windowTokens) : null
+    const parts = [`　选段约 ${fmtTokens(used)} token`]
+    if (pctContext !== null) parts.push(`占当前上下文 ${pctContext}%`)
+    if (pctWindow !== null) parts.push(`占窗口 ${pctWindow}%`)
+    lines.push(parts.join('，'))
+  } else {
+    lines.push(`　选段 ${surfaceNodes.length} 个节点（token 计量不可用，算不出占比）`)
+  }
+  const rows = []
+  const names = { tools: '工具输出', files: '文件/附件', chat: '对话' }
+  for (const key of ['tools', 'files', 'chat']) {
+    const g = groups[key]
+    if (!g.count) continue
+    const top = g.top
+      .filter((t) => t.tokens > 0)
+      .sort((a, b) => b.tokens - a.tokens)
+      .slice(0, 2)
+      .map((t) => `${fmtTokens(t.tokens)} token${t.head ? `「${t.head}」` : ''}`)
+    rows.push(`　- ${g.count} 条${names[key]}，合计 ${fmtTokens(g.tokens)} token${top.length ? `（最大：${top.join('；')}）` : ''}`)
+  }
+  if (rows.length) {
+    lines.push('')
+    lines.push('这段里最占地方的是：')
+    lines.push(...rows)
+  }
+  return lines.join('\n')
+}
+
 function describeMap(session, cfg) {
   const segs = surfaceMap(session, cfg.foldSegmentTurns || 10)
   if (!segs.length) return '上下文还是空的，没东西可看。'
@@ -550,10 +727,15 @@ function createContextTools(deps) {
     {
       name: 'context_fold',
       description:
-        '把上下文里的某一（几）段压成摘要，前后的内容原样不动。逐字细节会消失，所以先把自己觉得不能忘的写进 remember——那几句会写进记忆，压完还在。压一段用 fromTurn/toTurn；压多段用 ranges（段与段可以不相邻）；都不填就是从头压到"最近 beforeTurns 轮之前"。',
+        '把上下文里的某一（几）段压成摘要，前后的内容原样不动。逐字细节会消失，所以先把自己觉得不能忘的写进 remember——那几句会写进记忆，压完还在。压一段用 fromTurn/toTurn；压多段用 ranges（段与段可以不相邻）；都不填就是从头压到"最近 beforeTurns 轮之前"。要确认区间时先传 preview: true：只算不压，返回这段里压的是什么、占当前上下文多少，看完再决定改区间还是真压。',
       parameters: {
         type: 'object',
         properties: {
+          preview: {
+            type: 'boolean',
+            description:
+              '只预览不压缩：算好区间边界和选段占比，会话一个字都不动。适合先确认"这段确实是无效内容"再动手。',
+          },
           fromTurn: {
             type: 'integer',
             minimum: 1,
@@ -652,13 +834,44 @@ function createContextTools(deps) {
         } else {
           runs = [{ from: clampTurn(args && args.fromTurn), to: clampTurn(args && args.toTurn) }]
         }
+        if (selfSummary && runs.length > 1) {
+          return { text: '自写摘要一次只能配一段。要多段就别填 summary，让它自己写；或者分几次调。' }
+        }
+        if (args && args.preview) {
+          deps.log(
+            cfg,
+            `context_fold 预览 段=${runs.length} ${runs.map((r) => `${r.from ?? '开头'}~${r.to ?? `最近${keepTurns}轮之前`}`).join(',')}`,
+          )
+          let meter = null
+          try {
+            meter = deps.meter ? deps.meter(agent).svc : null
+          } catch {}
+          let windowTokens = null
+          try {
+            windowTokens = deps.window ? await deps.window(agent, session) : null
+          } catch {}
+          const blocks = []
+          const missed = []
+          /* ranges 的 runs 是倒序的（从后往前压），预览按轮次正序展示，人看着才顺 */
+          for (const run of [...runs].sort((a, b) => (a.from ?? 0) - (b.from ?? 0))) {
+            const located = locateRun(session, run, keepTurns, cfg.foldSegmentTurns || 10)
+            if (!located.ok) {
+              missed.push(located.text)
+              continue
+            }
+            blocks.push(previewRunText(session, located, meter, windowTokens))
+          }
+          if (!blocks.length) return { text: `预览（没压，会话没动）\n\n${missed.join('；')}` }
+          const body = blocks.length > 1 ? blocks.map((b, i) => `#${i + 1}\n${b}`).join('\n\n') : blocks[0]
+          const missedNote = missed.length ? `\n\n没算出的段：${missed.join('；')}` : ''
+          return {
+            text: `预览（没压，会话没动）\n\n${body}${missedNote}\n\n确认这样压，就不带 preview 再调一次；要改区间，直接改 fromTurn/toTurn 重来。`,
+          }
+        }
         deps.log(
           cfg,
           `context_fold 开始 段=${runs.length} ${runs.map((r) => `${r.from ?? '开头'}~${r.to ?? `最近${keepTurns}轮之前`}`).join(',')} 记住=${remember.length}字`,
         )
-        if (selfSummary && runs.length > 1) {
-          return { text: '自写摘要一次只能配一段。要多段就别填 summary，让它自己写；或者分几次调。' }
-        }
         if (remember) {
           try {
             await deps.remember(cfg, remember)
@@ -854,69 +1067,40 @@ function createContextTools(deps) {
           /* 每段都重取一次 session：上一段压完 surface 就变了，旧边界不能再用 */
           const session = deps.sessionOf(agent)
           if (!session) return { ok: false, text: '看不到自己的上下文。' }
-          const segs = surfaceMap(session, cfg.foldSegmentTurns || 10)
-          const turns = segs.map((s) => s.turnTo).filter((t) => typeof t === 'number')
-          if (!turns.length) return { ok: false, text: '还没到能压的时候。' }
-          const maxTurn = Math.max(...turns)
-          const toLine = run.to ?? Math.max(1, maxTurn - keepTurns)
-          const fromLine = run.from ?? null
-          const label = `第${fromLine ?? 1}-${toLine}轮`
-          if (toLine < 1) {
-            return { ok: false, text: `最近 ${keepTurns} 轮已经占满了，前面没剩可压的。` }
+          const located = locateRun(session, run, keepTurns, cfg.foldSegmentTurns || 10)
+          if (!located.ok) {
+            const tag = { 'no-boundary': '找不到边界', already: '区间已压过', empty: '区间为空' }[located.reason]
+            if (tag) deps.log(cfg, `context_fold ${tag} ${located.label}`)
+            return { ok: false, text: located.text }
           }
-
-          const bounds = turnBoundaries(session)
-          const nodes = session.surface?.nodes || []
-          const firstNode = nodes[0]
-          /*
-           * 只留「还在 surface 上」的回合开头。
-           * 压过的段会留下日志里有、surface 里没有的边界，拿它当 end 会被拒
-           * （not found in surface），拿它当替换边界更糟。
-           */
-          const onSurface = new Set(nodes.map((n) => String(n)))
-          const usable = bounds.filter((b) => String(b.seq) !== String(firstNode) && onSurface.has(String(b.seq)))
-          /* start：第一个 >= fromTurn 的回合；end：第一个 > toLine 的回合（它自己不压） */
-          const startEntry = usable.find((b) => fromLine === null || b.turn >= fromLine)
-          const endEntry = usable.find((b) => b.turn > toLine)
-          if (!startEntry || !endEntry) {
-            deps.log(cfg, `context_fold 找不到边界 ${label}`)
-            return { ok: false, text: `${label}找不到完整回合边界。` }
-          }
-          if (fromLine !== null && startEntry.turn > toLine) {
-            deps.log(cfg, `context_fold 区间已压过 ${label}`)
-            return { ok: false, text: `${label}已经压过了（现在最早能看到第${startEntry.turn}轮）。` }
-          }
-          if (!(endEntry.seq > startEntry.seq)) {
-            deps.log(cfg, `context_fold 区间为空 ${label}`)
-            return { ok: false, text: `${label}两头挨着，没东西可压。` }
-          }
+          const { startSeq, endSeq, startEntry, toLine, label } = located
 
           if (selfSummary) {
-            const swapped = replaceWithSummary(session, startEntry.seq, endEntry.seq, selfSummary)
+            const swapped = replaceWithSummary(session, startSeq, endSeq, selfSummary)
             if (!swapped.ok) {
               deps.log(cfg, `context_fold 自写摘要被拒 ${label}: ${swapped.why}`)
               return { ok: false, fatal: true, text: `${label}没换成：${swapped.why}` }
             }
             deps.log(
               cfg,
-              `context_fold 自写摘要 seq ${startEntry.seq}-${endEntry.seq} 轮 ${startEntry.turn}-${toLine} ok=true`,
+              `context_fold 自写摘要 seq ${startSeq}-${endSeq} 轮 ${startEntry.turn}-${toLine} ok=true`,
             )
             return { ok: true, text: `${label}换成了一句话摘要（没跑模型）` }
           }
 
           let folded = null
           try {
-            folded = await compaction.compactRegion(startEntry.seq, endEntry.seq, agent, exec.signal)
+            folded = await compaction.compactRegion(startSeq, endSeq, agent, exec.signal)
           } catch (error) {
             const message = String((error && error.message) || error)
-            deps.log(cfg, `context_fold seq ${startEntry.seq}-${endEntry.seq} 被拒: ${message.slice(0, 130)}`)
+            deps.log(cfg, `context_fold seq ${startSeq}-${endSeq} 被拒: ${message.slice(0, 130)}`)
             return { ok: false, fatal: true, text: `${label}被拒：${message.slice(0, 150)}` }
           }
           /* compactRegion 的返回值里有真实 token 账，别丢 */
           const saved = Number(folded && folded.shadowedTokenCount)
           deps.log(
             cfg,
-            `context_fold seq ${startEntry.seq}-${endEntry.seq} 轮 ${startEntry.turn}-${toLine} ok=true 压掉=${Number.isFinite(saved) ? saved : '?'}token`,
+            `context_fold seq ${startSeq}-${endSeq} 轮 ${startEntry.turn}-${toLine} ok=true 压掉=${Number.isFinite(saved) ? saved : '?'}token`,
           )
           return {
             ok: true,
@@ -1104,6 +1288,61 @@ export function apply(ctx, config = {}) {
     return { svc: undefined, from: 'none' }
   }
 
+  /**
+   * tokenMeter 和 compaction 一样，可能被 preset 的 isolate 圈住。
+   * 分层摸，摸到能用 measure() 的为止。
+   */
+  function meterOf(agent) {
+    const layers = [
+      [
+        'agentPresets.serviceFor',
+        () => {
+          const presets = presetsService()
+          return presets && typeof presets.serviceFor === 'function' ? presets.serviceFor(agent, 'tokenMeter') : undefined
+        },
+      ],
+      ['agent.ctx.tokenMeter', () => (agent && agent.ctx ? agent.ctx.tokenMeter : undefined)],
+      [
+        'agent.ctx.get',
+        () => (agent && agent.ctx && typeof agent.ctx.get === 'function' ? agent.ctx.get('tokenMeter') : undefined),
+      ],
+      ['host ctx.get', () => service('tokenMeter')],
+    ]
+    for (const [from, get] of layers) {
+      try {
+        const svc = get()
+        if (svc && typeof svc.measure === 'function') return { svc, from }
+      } catch {}
+    }
+    return { svc: undefined, from: 'none' }
+  }
+
+  /** 模型窗口有多大：拿不到就返回 null，预览里就不报占比，别编分母 */
+  async function windowOf(agent, session) {
+    try {
+      const llm =
+        service('llm') || (agent && agent.ctx && (agent.ctx.llm || (agent.ctx.get && agent.ctx.get('llm'))))
+      if (!llm || typeof llm.resolveModelInfo !== 'function') return null
+      let provider
+      let model
+      try {
+        const ctxInfo = session.requestContext() || {}
+        provider = ctxInfo.provider
+        model = ctxInfo.model
+      } catch {}
+      if (!provider || !model) {
+        provider = agent && agent.options && agent.options.provider
+        model = agent && agent.options && agent.options.model
+      }
+      if (!provider || !model) return null
+      const info = await llm.resolveModelInfo(provider, model)
+      const window = info && info.context ? info.context.contextWindow : undefined
+      return Number.isFinite(window) && window > 0 ? window : null
+    } catch {
+      return null
+    }
+  }
+
   /** 先记后忘：压之前把要点写进图谱，压完还找得回来 */
   async function rememberNow(cfg, text) {
     if (!cfg.memory) throw new Error('没配 memory 服务')
@@ -1124,7 +1363,23 @@ export function apply(ctx, config = {}) {
   function registerContextTools(agent, scopeCtx) {
     const host = scopeCtx || (agent && agent.ctx)
     if (!host) return []
-    const tools = host.tools || (host.get && host.get('tools'))
+    /*
+     * 宿主 ctx 上读 .tools 会抛 "cannot get property tools without inject"，
+     * 因为插件没声明 inject。所以两个入口都各自兜住，谁通走谁。
+     */
+    let tools = null
+    try {
+      tools = host.tools
+    } catch {
+      tools = null
+    }
+    if (!tools && typeof host.get === 'function') {
+      try {
+        tools = host.get('tools')
+      } catch {
+        tools = null
+      }
+    }
     if (!tools || typeof tools.register !== 'function') {
       logLine(loadConfig(), 'tools 服务不可见，上下文工具没挂上')
       return []
@@ -1147,6 +1402,8 @@ export function apply(ctx, config = {}) {
       sessionOf,
       remember: rememberNow,
       compaction: compactionOf,
+      meter: meterOf,
+      window: windowOf,
       lastFoldOf: (id) => foldMarks.get(id) || 0,
       markFold: (id, turn) => foldMarks.set(id, turn),
     })
